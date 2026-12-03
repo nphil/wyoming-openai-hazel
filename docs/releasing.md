@@ -6,7 +6,7 @@ Three small robots (GitHub Actions "workflows", in `.github/workflows/`) do all 
 
 | Robot | When it runs | What it does | Can it publish? |
 |---|---|---|---|
-| **ci** | on every change to `main` and on every pull request | runs the whole test suite inside the upstream image (on the current upstream version **and** on the previous one, 0.6.1) | never |
+| **ci** | on every change to `main` and on every pull request | runs the whole test suite inside the upstream image (on the current upstream version **and** on the previous one, 0.9.1) | never |
 | **release** | when you start it (one command), or when the watcher calls it | tests, builds, starts the image, then publishes it | only if you give it a version |
 | **upstream-watch** | every day at 07:23 UTC, or when you start it | looks for a new `wyoming_openai` release and, if there is one, calls **release** | through **release** only |
 
@@ -127,7 +127,7 @@ All versions: <https://github.com/nphil/wyoming-openai-hazel/pkgs/container/wyom
 
 * **Why only linux/amd64:** the only machine that runs this image is an x86-64 Unraid server, and the smoke test can only start a container of the runner's own kind. An ARM image would be published without ever having been started, which is exactly what this pipeline prevents.
 * **The image is public.** Anyone can pull `ghcr.io/nphil/wyoming-openai-hazel` without a login, and Unraid's "update ready" check needs no credentials. The package came out public when the first release created it, and it is linked to this repository. If it ever turns private (a workflow cannot change that; only the website can): github.com, your profile, **Packages**, `wyoming-openai-hazel`, **Package settings**, *Danger Zone*, **Change visibility**, Public.
-* **Why `ci` also tests on 0.6.1:** if the 0.6.1 run turns red while the current one is green, we have started to depend on something that only exists in newer upstream versions. It is a warning for us; a release only needs the version being released to pass.
+* **Why `ci` also tests on 0.9.1:** if the 0.9.1 run turns red while the current one is green, we have started to depend on something that only exists in newer upstream versions. It is a warning for us; a release only needs the version being released to pass.
 * **The watcher pauses itself:** GitHub switches off scheduled workflows in a repository with no activity for 60 days. If the daily run ever stops appearing, open the Actions tab, pick *upstream-watch* and press **Enable workflow**.
 * **Where the rules live:** version numbers and "is there something new?" are decided by `scripts/hazel_version.py`, the automatic release text by `scripts/hazel_notes.py`; both are covered by `tests/test_versioning.py`, which runs inside the image build like all other tests.
 * **The watcher's own commit does not start `ci`:** GitHub never lets a workflow's built-in token start another workflow. That is fine, because the release it follows has just tested exactly that code.
