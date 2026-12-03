@@ -14,9 +14,9 @@ All extras are **off unless you switch them on** with an environment variable. T
 
 | Extra | What it does | Why it helps | Switch |
 |---|---|---|---|
-| **Early transcription** | Starts the speech-to-text request as soon as you pause for 0.3 s, instead of waiting for Home Assistant to decide you are done (it waits 0.7 s). If you were really finished, the answer is already there. If you kept talking, the early answer is thrown away and the normal request runs. | Saves the whole transcription time (0.4 to 0.9 s on our server) | `HAZEL_STT_EARLY=1` |
+| **Early transcription** | Starts the speech-to-text request as soon as you pause for 0.3 s, instead of waiting for Home Assistant to decide you are done (it waits 0.7 s). If you were really finished, the answer is already there. If you kept talking, the early answer is thrown away and the normal request runs. It counts against upstream's own `STT_CONCURRENT_REQUESTS` limit like any other speech-to-text request, so the limit is never exceeded. | Saves the whole transcription time (0.4 to 0.9 s on our server) | `HAZEL_STT_EARLY=1` |
 | **GPU wake-up hook** | Touches a file when a voice request starts. A small program on the GPU host can watch that file and wake a sleeping graphics card before the audio arrives. | Removes the "first request after the card slept" delay | `HAZEL_GPU_WAKE_FILE=/wake/wake` |
-| **Sentence concurrency** | Lets you choose how many sentences of a reply are synthesized at the same time (the original always uses 3). One at a time gets the *first* sentence to your ears sooner on a busy speech server. | Faster first sound on multi-sentence replies | `HAZEL_TTS_CONCURRENCY=1` |
+| **Sentence concurrency** | A short name for the original's own `TTS_CONCURRENT_REQUESTS` (3 by default): how many sentences of a reply are synthesized at the same time. One at a time gets the *first* sentence to your ears sooner on a busy speech server. If you set `TTS_CONCURRENT_REQUESTS` yourself, that wins, and the start-up log says which value is in use. | Faster first sound on multi-sentence replies | `HAZEL_TTS_CONCURRENCY=1` |
 | **Voice display names** | Shows `Hazel` in Home Assistant's voice picker while the id sent to the speech server stays `af_hazel`. | Friendly names for blended or custom voices | `HAZEL_TTS_VOICE_LABELS="af_hazel=Hazel"` |
 | **Home Assistant on/off sensor** | Tells Home Assistant over MQTT whether this bridge is running: one sensor that is **on** while the bridge answers and **off** when it does not, when the container is stopped or has crashed, and when the whole machine has lost power. See [Home Assistant on/off sensor (MQTT)](#home-assistant-onoff-sensor-mqtt). | Lets Home Assistant switch to a backup voice engine exactly when the bridge is really gone | `HAZEL_MQTT_HOST=192.168.1.146` |
 | **Timing log** | Writes how long speech-to-text and the first sound took. | Lets you see what is slow | `HAZEL_LOG_TIMING=1` (default on) |
@@ -60,7 +60,7 @@ All the original bridge's settings (`STT_*`, `TTS_*`, `WYOMING_*`) work exactly 
 | `HAZEL_STT_EARLY_RESUME_MS` | `100` | New sound after the early request that makes it stale |
 | `HAZEL_STT_EARLY_MAX_PASSES` | `3` | Early requests per command (a pause in the middle of a sentence can start a second one) |
 | `HAZEL_GPU_WAKE_FILE` | empty (off) | File to touch when a speech request starts, for example `/wake/wake` |
-| `HAZEL_TTS_CONCURRENCY` | upstream's `3` | Sentences synthesized at once |
+| `HAZEL_TTS_CONCURRENCY` | upstream's `3` | Sentences synthesized at once. Sets upstream's `TTS_CONCURRENT_REQUESTS` unless you set that yourself |
 | `HAZEL_TTS_VOICE_LABELS` | empty | `id=Name;id2=Name2` display names for the voice picker |
 | `HAZEL_LOG_TIMING` | `1` | Timing lines in the log |
 | `HAZEL_MQTT_HOST` | empty (off) | Address of the MQTT broker (Home Assistant's Mosquitto). Setting it switches the on/off sensor on |
@@ -108,7 +108,7 @@ Home Assistant creates the sensor by itself (MQTT discovery) the moment the brid
 
 ## How it is tested
 
-The test suite starts the **real container entry point** against stub speech servers and talks to it exactly like Home Assistant does (Wyoming protocol over TCP). There is a test for every extra, for streaming (first audio chunk arrives before synthesis ends), for `STT_EXTRA_BODY` reaching both the normal and the early request, an end-to-end conversation, and a *canary* that fails the moment upstream changes something this package relies on. The Home Assistant sensor is tested against a stand-in MQTT broker in the same way: the real entry point is started, killed, stopped, starved of its Wyoming port and cut off from the broker, and the test reads what the broker (and so Home Assistant) would have seen. The same suite runs on the current and on the previous upstream version. See `tests/`.
+The test suite starts the **real container entry point** against stub speech servers and talks to it exactly like Home Assistant does (Wyoming protocol over TCP). There is a test for every extra, for streaming (first audio chunk arrives before synthesis ends), for `STT_EXTRA_BODY` reaching both the normal and the early request, an end-to-end conversation, and a *canary* that fails the moment upstream changes something this package relies on. The Home Assistant sensor is tested against a stand-in MQTT broker in the same way: the real entry point is started, killed, stopped, starved of its Wyoming port and cut off from the broker, and the test reads what the broker (and so Home Assistant) would have seen. The same suite runs on the current and on the previous upstream version (0.9.1 now). See `tests/`.
 
 ## What we measured
 
@@ -136,7 +136,7 @@ The general-purpose extras are offered to the original project as separate, smal
 | Extra | Link | State |
 |---|---|---|
 | Early transcription | [issue #93](https://github.com/roryeckel/wyoming_openai/issues/93) and [pull request #94](https://github.com/roryeckel/wyoming_openai/pull/94) | draft, waiting for the maintainer's view (it is the largest of the three) |
-| Sentence concurrency | [pull request #95](https://github.com/roryeckel/wyoming_openai/pull/95) | open |
+| Sentence concurrency | [pull request #95](https://github.com/roryeckel/wyoming_openai/pull/95) | no longer needed: upstream 0.10.0 has its own `TTS_CONCURRENT_REQUESTS` limit, and `HAZEL_TTS_CONCURRENCY` now just sets it |
 | Voice display names | [pull request #96](https://github.com/roryeckel/wyoming_openai/pull/96) | open |
 
 The GPU wake-up hook is specific to our setup and stays here.

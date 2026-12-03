@@ -34,10 +34,10 @@ jobs:
       fail-fast: false
       matrix:
         # "current" = the version in upstream.version, i.e. what we ship.
-        # "0.6.1" = the previous upstream release we still work with. If it goes red while "current" is green, we have
+        # "0.9.1" = the previous upstream release we still work with. If it goes red while "current" is green, we have
         # started to depend on something that only exists in newer upstream versions. Raise this number only on purpose
         # (when we decide to stop supporting the old release).
-        upstream: [current, '0.6.1']
+        upstream: [current, '0.9.1']
     steps:
       - uses: actions/checkout@v7
 
