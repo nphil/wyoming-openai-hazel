@@ -11,17 +11,23 @@ the extras could be installed: the sensor reports the bridge, and the stock brid
 from __future__ import annotations
 
 import logging
+import os
 import runpy
 import sys
+from collections.abc import MutableMapping, Sequence
 
 from . import __version__
 from .config import HazelConfig
 
 # What this package overrides or reads on the upstream handler. Missing names mean upstream changed shape.
 REQUIRED_MEMBERS = (
-    "handle_event", "write_event", "_handle_audio_start", "_handle_audio_chunk", "_handle_audio_stop",
-    "_get_stt_extra_body", "_is_asr_model_streaming", "_is_asr_model_realtime",
+    "handle_event", "write_event", "disconnect", "_handle_audio_start", "_handle_audio_chunk", "_handle_audio_stop",
+    "_get_stt_extra_body", "_apply_plural_stt_languages",
 )
+
+# Upstream's own name for the number of text-to-speech requests allowed at once (an environment variable, or the option below).
+UPSTREAM_TTS_LIMIT = "TTS_CONCURRENT_REQUESTS"
+UPSTREAM_TTS_OPTION = "--tts-concurrent-requests"
 
 
 def install(config: HazelConfig) -> list[str]:
@@ -40,6 +46,27 @@ def install(config: HazelConfig) -> list[str]:
         raise RuntimeError("wyoming_openai.handler.OpenAIEventHandler is not the class this package was built for")
     upstream.OpenAIEventHandler = make_handler_class(config)
     return config.active()
+
+
+def apply_tts_concurrency(config: HazelConfig, environ: MutableMapping[str, str] | None = None,
+                          argv: Sequence[str] | None = None) -> tuple[bool, str] | None:
+    """``HAZEL_TTS_CONCURRENCY`` is upstream's ``TTS_CONCURRENT_REQUESTS``: this sets it, unless it was set on purpose.
+
+    Upstream reads its settings after this runs, so the value only has to be in the environment by then. Returns ``(applied,
+    line for the start-up banner)``, or ``None`` when ``HAZEL_TTS_CONCURRENCY`` is not set.
+    """
+    if config.tts_concurrency is None:
+        return None
+    environ = os.environ if environ is None else environ
+    argv = sys.argv[1:] if argv is None else argv
+    mine = f"HAZEL_TTS_CONCURRENCY={config.tts_concurrency}"
+    explicit = environ.get(UPSTREAM_TTS_LIMIT, "").strip()
+    if explicit:
+        return False, f"{mine} is not used: {UPSTREAM_TTS_LIMIT}={explicit} (upstream's own name for it) is set and wins"
+    if any(arg == UPSTREAM_TTS_OPTION or arg.startswith(UPSTREAM_TTS_OPTION + "=") for arg in argv):
+        return False, f"{mine} is not used: {UPSTREAM_TTS_OPTION} (upstream's own setting) is given and wins"
+    environ[UPSTREAM_TTS_LIMIT] = str(config.tts_concurrency)
+    return True, f"{mine} is applied as {UPSTREAM_TTS_LIMIT}={config.tts_concurrency} (upstream's own name for it)"
 
 
 def start_beacon(config: HazelConfig) -> None:
@@ -64,8 +91,13 @@ def main() -> None:
         from wyoming_openai import __version__ as upstream_version
 
         active = install(config)
+        tts = apply_tts_concurrency(config)
+        if tts is not None and not tts[0]:
+            active = [name for name in active if not name.startswith("tts-concurrency")]
         print(f"wyoming-openai-hazel {__version__} on wyoming_openai {upstream_version}; extras on: "
               f"{', '.join(active) or 'none'}", file=sys.stderr, flush=True)
+        if tts is not None:
+            print(f"wyoming-openai-hazel: {tts[1]}", file=sys.stderr, flush=True)
     except Exception as exc:
         logging.basicConfig(level=logging.INFO)
         logging.getLogger(__name__).exception("Hazel extras could NOT be installed (%s); running the stock bridge", exc)

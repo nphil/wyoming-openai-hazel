@@ -6,7 +6,7 @@
     HAZEL_STT_EARLY_MIN_SPEECH_MS  speech needed before silence counts (default 250)
     HAZEL_STT_EARLY_RESUME_MS  new sound after the early request that makes it stale (default 100)
     HAZEL_STT_EARLY_MAX_PASSES early requests per utterance, including re-tries after a pause (default 3)
-    HAZEL_TTS_CONCURRENCY      sentences synthesized at the same time (default: upstream's 3)
+    HAZEL_TTS_CONCURRENCY      text-to-speech requests at the same time: sets upstream's TTS_CONCURRENT_REQUESTS unless that is set (default: upstream's 3)
     HAZEL_TTS_VOICE_LABELS     "voice_id=Display name;other_id=Other name" shown by Home Assistant's voice picker
     HAZEL_LOG_TIMING           1 = log speech-to-text and text-to-speech timings (default 1)
 
