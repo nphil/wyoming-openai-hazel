@@ -150,6 +150,8 @@ class StubBackend:
     tts_requests: list[TtsRequest] = field(default_factory=list)
     tts_in_flight: int = 0
     tts_max_in_flight: int = 0
+    stt_in_flight: int = 0                # transcription requests being served right now
+    stt_max_in_flight: int = 0            # the most there were at the same moment since the last reset
     port: int = 0
 
     def __post_init__(self) -> None:
@@ -193,6 +195,8 @@ class StubBackend:
         self.tts_requests.clear()
         self.tts_in_flight = 0
         self.tts_max_in_flight = 0
+        self.stt_in_flight = 0
+        self.stt_max_in_flight = 0
         self._stt_failed = 0
 
     # ----- speech to text ----------------------------------------------------------------------------------------
@@ -222,22 +226,26 @@ class StubBackend:
             retry_count=request.headers.get("x-stainless-retry-count"),
         )
         self.stt_requests.append(record)
-
-        if self._stt_failed < self.stt_fail_first:
-            self._stt_failed += 1
-            record.status = self.stt_fail_status
-            record.answered = time.monotonic()
-            return web.json_response({"error": {"message": "stub: failing on purpose", "type": "stub_error"}},
-                                     status=record.status)
+        self.stt_in_flight += 1
+        self.stt_max_in_flight = max(self.stt_max_in_flight, self.stt_in_flight)
         try:
-            if self.stt_delay_s:
-                await asyncio.sleep(self.stt_delay_s)
-        except asyncio.CancelledError:
-            record.hung_up = True
-            raise
-        record.text = self.stt_text(record)
-        record.answered = time.monotonic()
-        return web.json_response({"text": record.text})
+            if self._stt_failed < self.stt_fail_first:
+                self._stt_failed += 1
+                record.status = self.stt_fail_status
+                record.answered = time.monotonic()
+                return web.json_response({"error": {"message": "stub: failing on purpose", "type": "stub_error"}},
+                                         status=record.status)
+            try:
+                if self.stt_delay_s:
+                    await asyncio.sleep(self.stt_delay_s)
+            except asyncio.CancelledError:
+                record.hung_up = True
+                raise
+            record.text = self.stt_text(record)
+            record.answered = time.monotonic()
+            return web.json_response({"text": record.text})
+        finally:
+            self.stt_in_flight -= 1
 
     # ----- text to speech ----------------------------------------------------------------------------------------
     async def _speech(self, request: web.Request) -> web.StreamResponse:

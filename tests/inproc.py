@@ -6,6 +6,8 @@ collect the events it writes instead of sending them to a socket.
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 from typing import Any
 
 from openai.types.audio import Transcription
@@ -24,6 +26,10 @@ from wyoming_openai_hazel.handler import make_handler_class
 
 URL = "http://stub.invalid/v1"
 
+# wyoming_openai 0.10.0 and later limit the requests of ALL connections together (STT_CONCURRENT_REQUESTS, TTS_CONCURRENT_REQUESTS);
+# before, only the sentences of one connection's synthesis were limited and speech-to-text was not limited at all.
+UPSTREAM_SHARES_LIMITS = importlib.util.find_spec("wyoming_openai.concurrency") is not None
+
 
 def make_info(*, stt_models: tuple[str, ...] = ("whisper-1",), stt_streaming_models: tuple[str, ...] = (),
               tts_models: tuple[str, ...] = ("kokoro",), tts_streaming_models: tuple[str, ...] = ("kokoro",),
@@ -37,15 +43,25 @@ def make_info(*, stt_models: tuple[str, ...] = ("whisper-1",), stt_streaming_mod
 class FakeTranscriptions:
     """Records every call (and the audio it carried) and answers with ``text``."""
 
-    def __init__(self, text: str = "fake transcript") -> None:
+    def __init__(self, text: str = "fake transcript", delay_s: float = 0.0) -> None:
         self.text = text
+        self.delay_s = delay_s            # how long each call takes
         self.calls: list[dict[str, Any]] = []
         self.wav: list[bytes] = []        # the audio each call carried, read at call time
+        self.in_flight = 0                # calls running right now (a cancelled call stops counting)
+        self.max_in_flight = 0
 
     async def create(self, **kwargs: Any) -> Transcription:
         self.calls.append(kwargs)
         file = kwargs.get("file")
         self.wav.append(file.getvalue() if hasattr(file, "getvalue") else b"")
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay_s:
+                await asyncio.sleep(self.delay_s)
+        finally:
+            self.in_flight -= 1
         return Transcription(text=self.text)
 
 
@@ -59,8 +75,8 @@ class FakeSttClient:
 
     backend = OpenAIBackend.OPENAI
 
-    def __init__(self, text: str = "fake transcript") -> None:
-        self.transcriptions = FakeTranscriptions(text)
+    def __init__(self, text: str = "fake transcript", delay_s: float = 0.0) -> None:
+        self.transcriptions = FakeTranscriptions(text, delay_s)
         self.audio = FakeAudio(self.transcriptions)
 
 

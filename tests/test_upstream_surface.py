@@ -8,25 +8,28 @@ published - instead of an extra silently turning itself off in production. (The 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import textwrap
 
 import openai
 import pytest
+import wyoming_openai.__main__ as upstream_main
 import wyoming_openai_hazel.handler as hazel_handler
-from inproc import build_handler
+from inproc import UPSTREAM_SHARES_LIMITS, build_handler
 from openai import omit
 from openai.resources.audio.transcriptions import AsyncTranscriptions
 from wyoming_openai import handler as upstream_module
 from wyoming_openai.handler import OpenAIEventHandler as STOCK
-from wyoming_openai_hazel.__main__ import REQUIRED_MEMBERS, install
+from wyoming_openai_hazel.__main__ import REQUIRED_MEMBERS, UPSTREAM_TTS_LIMIT, UPSTREAM_TTS_OPTION, install
 from wyoming_openai_hazel.config import HazelConfig
 
 # Set by upstream's __init__ (or assigned by us); the extras read or replace them.
-INSTANCE_ATTRIBUTES = (
-    "_tts_semaphore", "_wyoming_info", "_stt_client", "_current_asr_model", "_current_language", "_stt_temperature",
-    "_stt_prompt", "_wav_buffer", "_is_recording",
-)
+INSTANCE_ATTRIBUTES = ("_wyoming_info", "_stt_client", "_stt_temperature", "_stt_prompt", "_wav_buffer", "_audio_stream")
+# Only on wyoming_openai 0.10.0 and later (see test_the_shared_speech_to_text_limit_is_where_the_early_request_looks_for_it).
+NEWER_UPSTREAM_ATTRIBUTES = ("_stt_limit",)
+# What the early request reads of the audio stream upstream keeps between audio-start and audio-stop.
+AUDIO_STREAM_FIELDS = {"model", "language", "realtime", "streaming", "failed"}
 # What the early request passes to the OpenAI client.
 EARLY_REQUEST_ARGUMENTS = ("file", "model", "language", "temperature", "prompt", "response_format", "extra_body")
 
@@ -61,7 +64,7 @@ def test_nothing_is_read_from_upstream_that_the_lists_above_do_not_cover(stock_i
             if is_self or is_super:
                 used.add(node.attr)
     ours = set(vars(hazel_handler.HazelEventHandler)) | {name for name in used if name.startswith(("_hazel", "hazel"))}
-    from_upstream = sorted(used - ours)
+    from_upstream = sorted(used - ours - set(NEWER_UPSTREAM_ATTRIBUTES))
     assert from_upstream, "the scan found nothing - it is broken"
     missing = [name for name in from_upstream if not hasattr(stock_instance, name)]
     assert not missing, f"the handler uses {missing}, which upstream no longer has"
@@ -71,25 +74,57 @@ def test_nothing_is_read_from_upstream_that_the_lists_above_do_not_cover(stock_i
     assert not unlisted, f"add {unlisted} to INSTANCE_ATTRIBUTES"
 
 
-def _dict_keys(source: str, variable: str) -> set[str]:
-    """The string keys of the dict literal assigned to ``variable`` in ``source`` (e.g. the keyword arguments of a request)."""
-    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+def test_the_audio_stream_state_has_the_fields_the_early_request_reads() -> None:
+    fields = {field.name for field in dataclasses.fields(upstream_module._AudioStreamState)}
+    assert AUDIO_STREAM_FIELDS <= fields, f"upstream's audio stream state lost {sorted(AUDIO_STREAM_FIELDS - fields)}"
+
+
+def test_the_shared_speech_to_text_limit_is_where_the_early_request_looks_for_it(stock_instance) -> None:
+    assert hazel_handler.UPSTREAM_HAS_STT_LIMIT is UPSTREAM_SHARES_LIMITS
+    if UPSTREAM_SHARES_LIMITS:
+        limit = stock_instance._stt_limit
+        assert isinstance(limit.limit, int) and callable(limit.acquire)
+
+
+def test_the_upstream_names_of_the_text_to_speech_limit_exist() -> None:
+    """HAZEL_TTS_CONCURRENCY works by setting upstream's own variable, which only helps while upstream still reads it."""
+    source = inspect.getsource(upstream_main)
+    assert UPSTREAM_TTS_OPTION in source and f'"{UPSTREAM_TTS_LIMIT}"' in source
+
+
+def _assigned_keys(source: str, variable: str) -> set[str]:
+    """The string keys of the one dict literal assigned to ``variable`` in ``source``, plus those added as ``variable["key"] = ...``.
+
+    Together these are the keyword arguments of a request that is built in a dict first.
+    """
+    tree = ast.parse(textwrap.dedent(source))
+    literals, added = [], set()
+    for node in ast.walk(tree):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
-        if any(isinstance(t, ast.Name) and t.id == variable for t in targets) and isinstance(node.value, ast.Dict):
-            return {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
-    raise AssertionError(f"no dict literal assigned to {variable!r}")
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == variable and isinstance(node.value, ast.Dict):
+                literals.append({key.value for key in node.value.keys if isinstance(key, ast.Constant)})
+            elif (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == variable
+                  and isinstance(target.slice, ast.Constant)):
+                added.add(target.slice.value)
+    assert len(literals) == 1, f"expected one dict literal assigned to {variable!r}, found {len(literals)}"
+    return literals[0] | added
 
 
 def test_the_early_request_has_the_same_arguments_as_upstreams_own_request() -> None:
-    """If upstream starts sending another field with its transcription request, the early request would lack it."""
-    upstream_keys = _dict_keys(inspect.getsource(STOCK._handle_audio_stop), "transcription_kwargs")
+    """If upstream starts sending another field with its transcription request, the early request would lack it.
+
+    Upstream builds the request in whichever of its methods handles audio-stop (it moved between releases), so the whole module
+    is searched for the one place that builds it.
+    """
+    upstream_keys = _assigned_keys(inspect.getsource(upstream_module), "transcription_kwargs")
     our_source = inspect.getsource(hazel_handler.HazelEventHandler._early_request)
-    our_keys = _dict_keys(our_source, "kwargs")
+    our_keys = _assigned_keys(our_source, "kwargs")
     # "stream" is left out of the early request on purpose: streaming models never take the early path.
-    # "languages" (wyoming_openai >= 0.8.0) is added after the literal, only when set, like extra_body.
-    assert our_keys == upstream_keys - {"stream", "languages"}
+    # "languages" is added only when set; upstream sends omit otherwise, which is the same as leaving it out.
+    assert our_keys - {"languages"} == upstream_keys - {"stream", "languages"}
     if "languages" in upstream_keys:
-        assert 'kwargs["languages"]' in our_source
+        assert "languages" in our_keys
 
 
 def test_the_installed_openai_sdk_accepts_what_we_pass() -> None:
@@ -138,8 +173,8 @@ def test_install_twice_in_one_process_replaces_the_extras_instead_of_stacking_th
 
 
 def test_install_refuses_when_upstream_lost_a_member_and_leaves_upstream_alone(pristine_upstream, monkeypatch) -> None:
-    monkeypatch.delattr(STOCK, "_is_asr_model_realtime")
-    with pytest.raises(RuntimeError, match="_is_asr_model_realtime"):
+    monkeypatch.delattr(STOCK, "_apply_plural_stt_languages")
+    with pytest.raises(RuntimeError, match="_apply_plural_stt_languages"):
         install(HazelConfig())
     assert pristine_upstream.OpenAIEventHandler is STOCK
 

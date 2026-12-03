@@ -18,7 +18,7 @@ import wave
 
 import openai
 import pytest
-from inproc import FakeSttClient, build_handler, make_info
+from inproc import UPSTREAM_SHARES_LIMITS, FakeSttClient, build_handler, make_info
 from openai import omit
 from wyoming.asr import Transcribe
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
@@ -33,6 +33,8 @@ TAIL = silence(1000)                # the quiet before Home Assistant decides th
 FULL = LEAD + WORDS + TAIL          # 2.2 s = 35200 samples; the early request goes out 300 ms into the tail
 SPEECH_ENDS = samples_of(LEAD + WORDS)
 STOCK_BRIDGE = [sys.executable, "-m", "wyoming_openai"]
+SAME_TEXT = "turn on the kitchen light"       # an answer that does not depend on how much audio the request carried
+needs_shared_limits = pytest.mark.skipif(not UPSTREAM_SHARES_LIMITS, reason="wyoming_openai before 0.10.0 has no speech-to-text limit")
 
 
 # =====================================================================================================================
@@ -241,6 +243,67 @@ async def test_two_commands_at_the_same_time_do_not_mix_up_their_answers(bridge,
     assert samples_of(LEAD + speech(600) + silence(350) + speech(500)) + 0.25 * RATE <= heard <= samples_of(tricky), text_tricky
     assert len(b.lines_matching("early-stt: request started")) == 3               # 1 + 2: none lost, none doubled
     assert 2 <= len(backend.stt_requests) <= 3                                     # (a dropped request may not have got to the server)
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_the_early_request_and_the_normal_request_do_not_wait_for_each_other(bridge, backend) -> None:
+    """The early request holds the only slot while upstream's own audio-stop request wants one: it must wait, not deadlock."""
+    backend.stt_delay_s, backend.stt_text = 1.5, lambda request: SAME_TEXT      # still running when audio-stop arrives
+    stock = await bridge(args=STOCK_BRIDGE, warm=True, STT_CONCURRENT_REQUESTS="1")
+    stock_text, _ = await stock.client().transcribe(FULL)
+    backend.reset()
+    b = await bridge(warm=True, HAZEL_STT_EARLY="1", STT_CONCURRENT_REQUESTS="1")
+    text, stamps = await b.client().transcribe(FULL)
+
+    (request,) = backend.stt_requests                          # no second request for the same audio
+    assert request.arrived < stamps.audio_stop_sent - 0.3, "the one request should be the early one"
+    assert backend.stt_max_in_flight == 1
+    assert text == stock_text == SAME_TEXT
+    assert stamps.latency_s < backend.stt_delay_s, "audio-stop did not use the early request"
+    await b.wait_for_log("early-stt: used the early answer")
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_a_dropped_early_request_gives_its_slot_to_the_normal_request(bridge, backend) -> None:
+    backend.stt_delay_s, backend.stt_text = 0.5, lambda request: SAME_TEXT
+    b = await bridge(warm=True, HAZEL_STT_EARLY="1", STT_CONCURRENT_REQUESTS="1")
+    audio = LEAD + WORDS + silence(350) + speech(800) + silence(1000)      # the first early request goes stale, a second one covers it
+    text, stamps = await b.client().transcribe(audio)
+
+    assert text == SAME_TEXT
+    assert backend.stt_max_in_flight == 1
+    assert len(backend.stt_requests) >= 1 and backend.stt_requests[-1].pcm.startswith(LEAD + WORDS)
+    assert len(b.lines_matching("early-stt: request started")) == 2
+    assert stamps.latency_s < 0.5
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_two_commands_at_the_same_time_are_both_answered(bridge, backend) -> None:
+    backend.stt_delay_s, backend.stt_text = 0.4, lambda request: SAME_TEXT
+    b = await bridge(warm=True, HAZEL_STT_EARLY="1", STT_CONCURRENT_REQUESTS="1")
+    (first, _), (second, _) = await asyncio.gather(b.client().transcribe(FULL), b.client().transcribe(FULL))
+    assert first == second == SAME_TEXT
+    assert backend.stt_max_in_flight == 1, "the early requests of two connections ran at the same time"
+
+
+@needs_shared_limits
+async def test_a_client_that_hangs_up_mid_command_gives_its_slot_back(bridge, backend) -> None:
+    backend.stt_delay_s, backend.stt_text = 30.0, lambda request: SAME_TEXT
+    b = await bridge(warm=True, HAZEL_STT_EARLY="1", STT_CONCURRENT_REQUESTS="1")
+    async with b.client().connect() as client:
+        await client.write_event(Transcribe(language="en").event())
+        await client.write_event(AudioStart(rate=RATE, width=2, channels=1).event())
+        for chunk in chunked(FULL[:samples_of(LEAD + WORDS) * 2 + 2 * 6400]):                 # up to the pause, no audio-stop
+            await client.write_event(AudioChunk(rate=RATE, width=2, channels=1, audio=chunk).event())
+        await b.wait_for_log("early-stt: request started")
+        await asyncio.sleep(0.2)                                                               # the request is at the speech server
+        assert backend.stt_in_flight == 1
+    backend.stt_delay_s = 0.0
+    started = asyncio.get_running_loop().time()
+    text, _ = await b.client().transcribe(FULL, realtime=False)
+    assert text == SAME_TEXT
+    assert asyncio.get_running_loop().time() - started < 5, "the hung-up client's early request still held the only slot"
+    assert backend.stt_requests[0].hung_up, "the early request of the client that went away was not cancelled"
 
 
 # =====================================================================================================================
@@ -533,6 +596,124 @@ async def test_a_broken_detector_switches_the_extra_off_instead_of_breaking_the_
     assert request.calls == [] and early.take() is None
 
 
+class Slot:
+    def __init__(self, limit: Limit) -> None:
+        self._limit: Limit | None = limit
+
+    def release(self) -> None:
+        limit, self._limit = self._limit, None
+        if limit is not None:
+            limit.in_use -= 1
+            limit.semaphore.release()
+
+
+class Limit:
+    """Like upstream's shared limit: ``acquire()`` waits for a free slot; ``in_use`` counts the slots held."""
+
+    def __init__(self, size: int) -> None:
+        self.semaphore = asyncio.Semaphore(size)
+        self.in_use = 0
+
+    async def acquire(self) -> Slot:
+        await self.semaphore.acquire()
+        self.in_use += 1
+        return Slot(self)
+
+
+async def test_the_early_request_holds_a_slot_while_it_runs_and_gives_it_back() -> None:
+    limit, request = Limit(1), Request(delay=0.1)
+    early = EarlyStt(request=request, limit=limit)
+    early.begin(FORMAT)
+    await feed_until_launch(early, request, FULL)
+    assert limit.in_use == 1
+    await asyncio.sleep(0.2)
+    assert limit.in_use == 0
+
+
+async def test_a_dropped_early_request_gives_its_slot_back() -> None:
+    limit, request = Limit(1), Request(delay=5)
+    early = EarlyStt(request=request, limit=limit)
+    early.begin(FORMAT)
+    await feed_until_launch(early, request, LEAD + WORDS + silence(400))
+    assert limit.in_use == 1
+    for chunk in chunked(speech(800)):                                        # the speaker carries on: the request is stale
+        early.feed(chunk)
+    await asyncio.sleep(0.01)
+    assert request.cancelled == 1 and limit.in_use == 0
+
+    for chunk in chunked(silence(500)):                                       # the next pause launches again
+        early.feed(chunk)
+        await asyncio.sleep(0)
+    assert len(request.calls) == 2 and limit.in_use == 1
+    early.end()                                                               # audio-stop (or a hang-up) without taking it
+    await asyncio.sleep(0.01)
+    assert request.cancelled == 2 and limit.in_use == 0
+
+
+async def test_a_request_that_is_waiting_for_a_slot_is_not_started_when_it_is_dropped() -> None:
+    limit, request = Limit(1), Request(delay=5)
+    other = await limit.acquire()                                             # another connection's request holds the only slot
+    early = EarlyStt(request=request, limit=limit)
+    early.begin(FORMAT)
+    for chunk in chunked(FULL):
+        early.feed(chunk)
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    assert request.calls == [] and limit.in_use == 1
+    early.end()
+    other.release()
+    await asyncio.sleep(0.01)
+    assert request.calls == [] and limit.in_use == 0 and limit.semaphore._value == 1, "a slot was lost"
+
+
+async def test_the_slot_the_caller_holds_takes_over_from_the_early_requests_slot() -> None:
+    """Upstream holds a slot around its request. While the early request still runs, one request must count as one slot."""
+    limit, request = Limit(2), Request(answer="EARLY", delay=0.3)
+    real = FakeSttClient("from the normal request")
+    early = EarlyStt(request=request, limit=limit)
+    client = EarlyClient(real, early)
+    early.begin(FORMAT)
+    await feed_until_launch(early, request, FULL)
+    caller_slot = await limit.acquire()                                       # what upstream does before it asks for the answer
+    assert limit.in_use == 2
+    waiting = asyncio.ensure_future(client.audio.transcriptions.create(file=None, model="whisper-1"))
+    await asyncio.sleep(0.05)
+    assert not waiting.done() and limit.in_use == 1, "the request must be counted once"
+    assert await waiting == "EARLY"
+    caller_slot.release()
+    assert limit.in_use == 0 and real.transcriptions.calls == []
+
+
+async def test_a_request_without_a_slot_yet_gives_way_to_the_normal_request_instead_of_waiting_for_the_callers_slot() -> None:
+    """The caller holds a slot and the early request still waits for one: waiting for each other would never end."""
+    limit, request = Limit(1), Request(answer="EARLY", delay=0.1)
+    other = await limit.acquire()
+    real = FakeSttClient("from the normal request")
+    early = EarlyStt(request=request, limit=limit)
+    client = EarlyClient(real, early)
+    early.begin(FORMAT)
+    for chunk in chunked(FULL):
+        early.feed(chunk)
+        await asyncio.sleep(0)
+    assert early.take() is None
+    result = await asyncio.wait_for(client.audio.transcriptions.create(file="the wav", model="whisper-1"), 2)
+    assert result.text == "from the normal request"
+    other.release()
+    await asyncio.sleep(0.01)
+    assert request.calls == [] and limit.in_use == 0
+
+
+async def test_a_request_that_cannot_be_built_switches_the_extra_off_for_the_utterance() -> None:
+    def cannot_build(pcm: bytes, fmt: tuple[int, int, int]):
+        raise RuntimeError("the handler has no audio stream")
+
+    early = EarlyStt(request=cannot_build)
+    early.begin(FORMAT)
+    for chunk in chunked(FULL):
+        early.feed(chunk)                                                      # must not raise
+    assert early.take() is None
+
+
 # =====================================================================================================================
 # Part 4 - the stand-in for the OpenAI client (EarlyClient)
 # =====================================================================================================================
@@ -754,3 +935,80 @@ async def test_the_early_request_keeps_the_audio_format_of_the_stream() -> None:
         assert (early.getframerate(), early.getnchannels(), early.getsampwidth()) == (rate, channels, 2)
         assert early.getnframes() == 1500 * rate // 1000              # the speech plus the 300 ms of silence that started it
     assert transcripts(handler) == ["hello"]
+
+
+# ----- with upstream's shared limit on speech-to-text (wyoming_openai 0.10.0 and later) --------------------------------------
+async def drive_within(handler, fake: FakeSttClient, audio: bytes, seconds: float = 5.0) -> int:
+    """``drive``, but a deadlock fails the test instead of hanging it."""
+    return await asyncio.wait_for(drive(handler, fake, audio), seconds)
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_the_normal_request_waits_for_the_early_one_and_uses_its_answer() -> None:
+    from wyoming_openai.concurrency import ConcurrencyLimit
+
+    fake = FakeSttClient("hello", delay_s=0.3)
+    handler = build_handler(EARLY_ON, stt_client=fake, stt_limit=ConcurrencyLimit(1))
+    assert await drive_within(handler, fake, FULL) == 1                        # the early request was out at audio-stop
+    assert transcripts(handler) == ["hello"]
+    assert len(fake.transcriptions.calls) == 1, "the same audio was sent again"
+    assert fake.transcriptions.max_in_flight == 1
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_a_stale_early_request_is_gone_before_the_normal_request_starts() -> None:
+    from wyoming_openai.concurrency import ConcurrencyLimit
+
+    fake = FakeSttClient("hello", delay_s=0.3)
+    handler = build_handler(EARLY_ON, stt_client=fake, stt_limit=ConcurrencyLimit(1))
+    audio = LEAD + WORDS + silence(350) + speech(800) + silence(200)           # an early request, dropped; then the normal one
+    await drive_within(handler, fake, audio)
+    assert transcripts(handler) == ["hello"]
+    assert len(fake.transcriptions.calls) == 2
+    assert fake.transcriptions.max_in_flight == 1
+    assert fake.transcriptions.wav[-1] != fake.transcriptions.wav[0]
+
+
+@needs_shared_limits
+async def test_with_a_limit_of_one_the_early_request_waits_its_turn_behind_another_connections_request() -> None:
+    from wyoming_openai.concurrency import ConcurrencyLimit
+
+    limit = ConcurrencyLimit(1)
+    other = await limit.acquire()                                              # another connection's request is at the speech server
+    fake = FakeSttClient("hello", delay_s=0.05)
+    handler = build_handler(EARLY_ON, stt_client=fake, stt_limit=limit)
+    command = asyncio.ensure_future(drive_within(handler, fake, FULL))
+    await asyncio.sleep(0.1)
+    assert fake.transcriptions.calls == [], "the early request went out without a slot"
+    other.release()
+    assert await command == 0                                                  # nothing had reached the speech server by audio-stop
+    assert transcripts(handler) == ["hello"]
+    assert fake.transcriptions.max_in_flight == 1
+    assert len(fake.transcriptions.calls) == 1, "the early request and the normal request both ran"
+
+
+async def test_a_command_that_changes_its_model_or_language_after_audio_start_is_transcribed_normally() -> None:
+    """The early request was built for the settings at the time; only the normal request knows the new ones."""
+    fake = FakeSttClient("hello")
+    handler = build_handler(EARLY_ON, stt_client=fake)
+    await handler.handle_event(Transcribe(language="en").event())
+    await handler.handle_event(AudioStart(rate=RATE, width=2, channels=1).event())
+    await handler.handle_event(Transcribe(language="en").event())
+    for chunk in chunked(FULL):
+        await handler.handle_event(AudioChunk(rate=RATE, width=2, channels=1, audio=chunk).event())
+        await asyncio.sleep(0)
+    assert fake.transcriptions.calls == []
+    await handler.handle_event(AudioStop().event())
+    assert len(fake.transcriptions.calls) == 1 and transcripts(handler) == ["hello"]
+
+
+async def test_the_connection_stays_open_after_a_transcript() -> None:
+    """Upstream's audio-stop answers False to close the connection after a failure, True otherwise: ours passes that on."""
+    fake = FakeSttClient("hello")
+    handler = build_handler(EARLY_ON, stt_client=fake)
+    await handler.handle_event(Transcribe(language="en").event())
+    await handler.handle_event(AudioStart(rate=RATE, width=2, channels=1).event())
+    for chunk in chunked(FULL):
+        await handler.handle_event(AudioChunk(rate=RATE, width=2, channels=1, audio=chunk).event())
+    assert await handler.handle_event(AudioStop().event()) is True
+    assert await handler.handle_event(AudioStop().event()) is True            # a stray audio-stop is no reason to close either
