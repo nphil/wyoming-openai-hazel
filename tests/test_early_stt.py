@@ -177,7 +177,7 @@ async def test_a_slow_early_request_is_waited_for_and_never_repeated(bridge, bac
 
 async def test_the_early_request_carries_exactly_the_settings_the_normal_request_would(bridge, backend) -> None:
     env = {"STT_PROMPT": "top-level prompt", "STT_TEMPERATURE": "0.2",
-           "STT_EXTRA_BODY": json.dumps({"prompt": "nphil's Office, Poobot", "hotwords": "Poobot", "vad_filter": True})}
+           "STT_EXTRA_BODY": json.dumps({"prompt": "Nphil's Office, Poobot", "hotwords": "Poobot", "vad_filter": True})}
     backend.stt_delay_s = 1.0
     b = await bridge(warm=True, HAZEL_STT_EARLY="1", **env)
     await b.client().transcribe(FULL, language="en")                         # the only request is the early one
@@ -186,7 +186,7 @@ async def test_the_early_request_carries_exactly_the_settings_the_normal_request
     assert early.filename == "recording.wav"
     assert early.fields["model"] == "whisper-1" and early.fields["language"] == "en"
     assert early.fields["response_format"] == "json" and early.fields["temperature"] == "0.2"
-    assert early.fields["prompt"] == "nphil's Office, Poobot" and early.fields["hotwords"] == "Poobot"   # the extra body wins
+    assert early.fields["prompt"] == "Nphil's Office, Poobot" and early.fields["hotwords"] == "Poobot"   # the extra body wins
 
     # ...the same on one bridge when the early request is dropped and the normal request follows (the dropped one may not have
     # got to the speech server before the drop, so it is checked only if it did)
@@ -805,7 +805,7 @@ EARLY_ON = HazelConfig(early_stt=True)
 
 async def test_the_early_request_is_built_exactly_like_upstreams_own_request() -> None:
     settings = {"stt_prompt": "Poobot", "stt_temperature": 0.2,
-                "stt_extra_body": {"prompt": "nphil's Office, Poobot", "hotwords": "Poobot", "vad_filter": True}}
+                "stt_extra_body": {"prompt": "Nphil's Office, Poobot", "hotwords": "Poobot", "vad_filter": True}}
     audio = LEAD + WORDS + silence(350) + speech(800) + silence(200)         # early request, dropped, then the normal one
     mine, stock = FakeSttClient("hello"), FakeSttClient("hello")
     mine_handler = build_handler(EARLY_ON, stt_client=mine, **settings)

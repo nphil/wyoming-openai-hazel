@@ -10,7 +10,7 @@ import sys
 import pytest
 from wyoming_client import silence, speech
 
-PROMPT = "nphil's Office, Poobot"
+PROMPT = "Nphil's Office, Poobot"
 LEAD = silence(200)
 FULL = LEAD + speech(1000) + silence(1000)                                        # one pause long enough for an early request
 DROPPED = LEAD + speech(1000) + silence(700) + speech(600) + silence(200)         # an early request that is dropped, then the normal one
